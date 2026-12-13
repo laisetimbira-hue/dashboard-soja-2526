@@ -1,149 +1,34 @@
-name: Atualizar dashboard
+# ---------------------------------------------------------------------------
+# APOSENTADO — não roda mais (unificação do login, dez/2026).
+#
+# Este workflow baixava as planilhas do Drive e injetava/enviava os dados
+# para uma coleção própria (dashboard_soja). Isso DUPLICAVA os dados: a
+# fonte da verdade já existe e já é mantida pelo robô de seedmax-qualidade
+# (scripts/atualizar.py + workflow atualizar-dados.yml, a cada 15 min),
+# que grava na coleção qualidade/ — a mesma que este dashboard lê agora
+# (index.html, smMontarDados, igual à Gestão de Qualidade).
+#
+# Por isso este arquivo ficou só como registro: o gatilho de agendamento
+# foi removido e o job não faz nada além de avisar. Para reativar seria
+# preciso desfazer a unificação — não faça isso sem revisar o plano em
+# seedmax-qualidade/docs/IMPLANTACAO.md (Etapa 6).
+# O script scripts/atualizar.py foi preservado no repo para rollback.
+# ---------------------------------------------------------------------------
+name: Atualizar dashboard (APOSENTADO)
 
 on:
-  schedule:
-    # a cada 15 min, das 06h às 20h no horário de Brasília (UTC-3 => 09-23 UTC), de segunda a sexta
-    - cron: '*/15 9-23 * * 1-5'
-  workflow_dispatch:        # botão "Run workflow" na aba Actions
+  workflow_dispatch:  # só manual, e o job abaixo só avisa que está aposentado
 
 permissions:
-  contents: write
-
-concurrency:
-  group: atualizar-dashboard
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  atualizar:
+  aposentado:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Baixar o repositório
-        uses: actions/checkout@v4
-
-      - name: Preparar Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Instalar dependências
-        run: pip install --quiet pandas openpyxl requests
-
-      - name: Rodar a atualização
-        id: rodar
-        env:
-          ID_ANALISES: ${{ secrets.ID_ANALISES }}
-          ID_BENEF: ${{ secrets.ID_BENEF }}
-          ID_ANALISES_INVERNO: ${{ secrets.ID_ANALISES_INVERNO }}
-          ID_BENEF_INVERNO: ${{ secrets.ID_BENEF_INVERNO }}
-        run: python scripts/atualizar.py
-
-      - name: Publicar as mudanças
-        id: publicar
+      - name: Aviso de aposentadoria
         run: |
-          if git diff --quiet index.html; then
-            echo "Nenhuma mudança nos dados — nada a publicar."
-            echo "publicou=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add index.html
-          git commit -m "Atualização automática de dados — $(TZ=America/Sao_Paulo date '+%d/%m/%Y %H:%M')"
-          git push
-          echo "publicou=true" >> "$GITHUB_OUTPUT"
-
-      # Só notifica quando o dashboard mudou de verdade E há algo relevante a contar
-      # Gmail como servidor de saída — o destinatário continua sendo o e-mail
-      # da cooperativa. GMAIL_SENHA é uma "senha de app", não a senha normal.
-      - name: Avisar por e-mail
-        if: steps.publicar.outputs.publicou == 'true' && steps.rodar.outputs.mudou == 'true'
-        uses: dawidd6/action-send-mail@v3
-        with:
-          server_address: smtp.gmail.com
-          server_port: 465
-          secure: true
-          username: ${{ secrets.GMAIL_USUARIO }}
-          password: ${{ secrets.GMAIL_SENHA }}
-          from: Gestao de Qualidade <${{ secrets.GMAIL_USUARIO }}>
-          to: ${{ secrets.EMAIL_DESTINO }}
-          subject: ${{ steps.rodar.outputs.assunto }}
-          html_body: file://resumo_email.html
-          convert_markdown: false
-
-      # ---------------------------------------------------------------
-      # Se qualquer etapa acima falhar, avisa por e-mail em vez de morrer
-      # em silêncio. Sem isso, o dashboard congela na versão antiga sem
-      # ninguém perceber.
-      # ---------------------------------------------------------------
-      - name: Montar aviso de falha
-        if: failure()
-        run: |
-          cat > erro_email.html <<'FIM'
-          <!DOCTYPE html>
-          <html><body style="margin:0;padding:24px;background:#F1F5F9;font-family:-apple-system,'Segoe UI',Roboto,Arial,sans-serif;">
-          <div style="max-width:600px;margin:0 auto;background:#fff;border-radius:12px;overflow:hidden;border:1px solid #E2E8F0;">
-
-            <div style="background:#7F1D1D;padding:20px 24px;">
-              <div style="color:#fff;font-size:17px;font-weight:800;">Falha na atualizacao do dashboard</div>
-              <div style="color:#FCA5A5;font-size:13px;margin-top:3px;">DATA_HORA</div>
-            </div>
-
-            <div style="padding:24px;">
-
-              <div style="font-size:14px;color:#0F172A;line-height:1.6;">
-                A rotina automatica nao conseguiu concluir. O dashboard continua
-                no ar com os <b>dados da ultima atualizacao bem-sucedida</b> &mdash;
-                nada foi corrompido, apenas nao houve atualizacao agora.
-              </div>
-
-              <div style="margin-top:22px;font-size:13px;font-weight:700;color:#0F172A;">O que costuma causar isso</div>
-              <ul style="margin:8px 0 0;padding-left:18px;font-size:13px;color:#475569;line-height:1.7;">
-                <li>Coluna renomeada ou removida na planilha</li>
-                <li>Aba renomeada (SOJA 25-26, LOTES COMPRADOS, CAMBAI, SIMAO, GIOVELLI, CERENNA)</li>
-                <li>Compartilhamento da planilha alterado no Drive</li>
-                <li>Planilha substituida por um arquivo novo (o ID muda)</li>
-                <li>Instabilidade momentanea do Google ou do GitHub</li>
-              </ul>
-
-              <div style="margin-top:20px;font-size:13px;color:#475569;line-height:1.6;">
-                O log completo diz exatamente onde parou. Se for instabilidade,
-                basta rodar de novo pelo botao <b>Run workflow</b>.
-              </div>
-
-              <div style="margin-top:26px;text-align:center;">
-                <a href="RUN_URL"
-                   style="display:inline-block;background:#DC2626;color:#fff;text-decoration:none;
-                          padding:11px 26px;border-radius:8px;font-size:14px;font-weight:700;">
-                  Ver o log do erro
-                </a>
-              </div>
-
-            </div>
-
-            <div style="padding:14px 24px;background:#F8FAFC;border-top:1px solid #E2E8F0;
-                        font-size:11px;color:#94A3B8;text-align:center;">
-              Mensagem automatica &middot; Gestao de Qualidade
-            </div>
-
-          </div></body></html>
-          FIM
-          sed -i "s|DATA_HORA|$(TZ=America/Sao_Paulo date '+%d/%m/%Y as %H:%M')|" erro_email.html
-          sed -i "s|RUN_URL|${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|" erro_email.html
-
-      # Falha vai SO para o administrador (EMAIL_ADMIN), nao para a equipe.
-      # Se EMAIL_ADMIN nao existir, cai no EMAIL_DESTINO para nao perder o aviso.
-      - name: Avisar que falhou
-        if: failure()
-        uses: dawidd6/action-send-mail@v3
-        with:
-          server_address: smtp.gmail.com
-          server_port: 465
-          secure: true
-          username: ${{ secrets.GMAIL_USUARIO }}
-          password: ${{ secrets.GMAIL_SENHA }}
-          from: Gestao de Qualidade <${{ secrets.GMAIL_USUARIO }}>
-          to: ${{ secrets.EMAIL_ADMIN || secrets.EMAIL_DESTINO }}
-          subject: "[ATENCAO] O dashboard nao foi atualizado"
-          html_body: file://erro_email.html
-          convert_markdown: false
+          echo "Este workflow está APOSENTADO."
+          echo "Os dados do dashboard vêm da coleção qualidade/, mantida pelo"
+          echo "robô de seedmax-qualidade (atualizar-dados.yml, a cada 15 min)."
+          echo "Nada foi baixado, processado ou enviado nesta execução."

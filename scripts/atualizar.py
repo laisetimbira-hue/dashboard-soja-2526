@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
 """
-SEED BASE — atualização automática do dashboard.
+APOSENTADO — não roda mais (unificação do login, dez/2026).
 
-Baixa as duas planilhas do Google Drive, processa e injeta os dados
-no index.html. Roda dentro do GitHub Actions.
+Este script baixava as planilhas do Google Drive e enviava os dados
+para uma coleção própria (dashboard_soja). Isso DUPLICAVA os dados: a
+fonte da verdade já existe e já é mantida pelo robô de seedmax-qualidade
+(scripts/atualizar.py + workflow atualizar-dados.yml, a cada 15 min),
+que grava na coleção qualidade/ — a mesma que o dashboard lê agora.
+
+O arquivo foi PRESERVADO inteiro para rollback (as funções abaixo
+continuam aqui, mas main() não executa mais nada). Para reativar seria
+preciso desfazer a unificação — não faça isso sem revisar o plano em
+seedmax-qualidade/docs/IMPLANTACAO.md (Etapa 6).
 
 Configuração via variáveis de ambiente (secrets do repositório):
   ID_ANALISES          → ID do arquivo ANALISES_DE_SEMENTES_DE_VERAO_25-26.xlsx
@@ -26,7 +34,7 @@ import openpyxl
 
 # ---------------------------------------------------------------- config
 
-HTML_PATH = "index.html"
+JSON_PATH = "data/dashboard-soja-2526.json"
 
 ID_ANALISES = os.environ.get("ID_ANALISES", "").strip()
 ID_BENEF    = os.environ.get("ID_BENEF", "").strip()
@@ -1138,51 +1146,26 @@ def parse_benef(buf):
 
 # ---------------------------------------------------------------- injeção
 
-def js(dados):
-    return json.dumps(dados, ensure_ascii=False, separators=(",", ":"))
+def carregar_json_anterior():
+    """Lê o JSON gerado na execução anterior (se existir).
 
-
-def substituir_const(html, nome, dados):
-    # a maioria das consts do dashboard é um array ([...]); MUDANCAS_RECENTES
-    # é o único objeto ({...}) atualizado por aqui, então o padrão se adapta
-    # ao tipo do dado em vez de assumir colchetes.
-    abre_fecha = (r"\{", r"\}") if isinstance(dados, dict) else (r"\[", r"\]")
-    novo, n = re.subn(
-        rf"const {nome} = {abre_fecha[0]}.*?{abre_fecha[1]};",
-        f"const {nome} = {js(dados)};",
-        html, count=1, flags=re.DOTALL,
-    )
-    if n == 0:
-        raise SystemExit(f"ERRO: não encontrei 'const {nome}' no {HTML_PATH}.")
-    if isinstance(dados, dict):
-        log(f"  {nome}: atualizado")
-    else:
-        log(f"  {nome}: {len(dados)} itens")
-    return novo
-
-
-def ler_const(html, nome):
-    """Extrai um array JS do HTML e devolve como lista Python."""
-    m = re.search(rf"const {nome} = (\[.*?\]);", html, re.DOTALL)
-    if not m:
-        return []
+    Serve para preservar o que esta execução não regenera: BENEF quando a
+    planilha de beneficiados não foi informada, os dados de Inverno quando
+    a planilha de Inverno não foi informada, o SUMMARY anterior (botão
+    "Δ anterior"), o histórico de aprovação e os conjuntos estáticos
+    (TZ_DATA e CAMPOS_SIGEF, que não vêm das planilhas do Drive).
+    """
     try:
-        return json.loads(m.group(1))
-    except json.JSONDecodeError:
-        return []
-
-
-def ler_const_obj(html, nome):
-    """Igual ao ler_const, mas pra const que é objeto ({...}), não array —
-    usado pro CV_META_INVERNO, pra preservar obtentor já cadastrado."""
-    m = re.search(rf"const {nome} = (\{{.*?\}});", html, re.DOTALL)
-    if not m:
-        return {}
-    try:
-        return json.loads(m.group(1))
-    except json.JSONDecodeError:
+        with open(JSON_PATH, encoding="utf-8") as f:
+            dados = json.load(f)
+        return dados.get("conjuntos", {}) if isinstance(dados, dict) else {}
+    except (OSError, json.JSONDecodeError):
         return {}
 
+
+# Último JSON lido (preenchido no início do main, usado pelo Inverno e
+# pelo gravar_dados). Começa vazio quando ainda não há JSON anterior.
+JSON_ANTERIOR = {}
 
 # Mesma ordem de classificação já usada em outros dois lugares do projeto
 # (a tabela de composição do e-mail de notificação, mais abaixo neste arquivo,
@@ -1195,8 +1178,8 @@ RANKING_ORDEM = ["A", "B", "BV", "C", "D", "X"]
 
 def detectar_mudancas_ranking(lots_novos, lots_antigos):
     """Compara o ranking de cada lote entre o estado publicado antes desta
-    execução (lots_antigos, capturado do index.html ANTES de ser sobrescrito)
-    e o estado recém-calculado agora (lots_novos).
+    execução (lots_antigos, lido do JSON anterior) e o estado recém-calculado
+    agora (lots_novos).
 
     Associa os registros por (lote, cultivar) — nunca por posição no array,
     já que a ordem pode mudar entre atualizações. Só entra no resultado
@@ -1239,88 +1222,85 @@ def detectar_mudancas_ranking(lots_novos, lots_antigos):
     }
 
 
-def atualizar_html(lots, summary, pms_cv, comprados, benef, nosso_plantio, inverno=None):
-    with open(HTML_PATH, encoding="utf-8") as f:
-        html = f.read()
+def gravar_dados(lots, summary, pms_cv, comprados, benef, nosso_plantio, inverno=None):
+    """Grava os conjuntos em data/dashboard-soja-2526.json (gitignored).
+
+    Substitui o antigo atualizar_html, que injetava os dados no index.html
+    público. O JSON é o artefato que o upload ao Firestore consome; o
+    index.html não é mais tocado por este script.
+    """
+    anterior = JSON_ANTERIOR
 
     # estado anterior — usado para montar o resumo do e-mail e para detectar
-    # mudanças de ranking (MUDANCAS_RECENTES), sempre lido ANTES de qualquer
-    # substituição neste html: é o que estava publicado antes desta execução.
+    # mudanças de ranking, sempre lido ANTES de qualquer substituição.
     global ESTADO_ANTERIOR
     ESTADO_ANTERIOR = {
-        "lots": ler_const(html, "LOTS"),
-        "summary": ler_const(html, "SUMMARY"),
-        "comprados": ler_const(html, "LOTES_COMPRADOS"),
-        "benef": ler_const(html, "BENEF"),
+        "lots": anterior.get("LOTS", []),
+        "summary": anterior.get("SUMMARY", []),
+        "comprados": anterior.get("LOTES_COMPRADOS", []),
+        "benef": anterior.get("BENEF", []),
     }
 
-    # comparação (estado publicado) x (estado recém-calculado nesta execução) —
-    # feita agora, antes de LOTS ser sobrescrito, para não comparar dados já
-    # atualizados contra eles mesmos.
     mudancas_ranking = detectar_mudancas_ranking(lots, ESTADO_ANTERIOR["lots"])
     log(
         f"  mudanças de ranking: {mudancas_ranking['total_subiram']} subiram · "
         f"{mudancas_ranking['total_cairam']} caíram"
     )
 
-    # guarda o SUMMARY atual como SUMMARY_PREV (alimenta o botão "Δ anterior")
-    atual = re.search(r"const SUMMARY = (\[.*?\]);", html, re.DOTALL)
-    if atual and "const SUMMARY_PREV" in html:
-        html, _ = re.subn(
-            r"const SUMMARY_PREV = \[.*?\];",
-            f"const SUMMARY_PREV = {atual.group(1)};",
-            html, count=1, flags=re.DOTALL,
-        )
+    # guarda o SUMMARY anterior como SUMMARY_PREV (alimenta o botão "Δ anterior")
+    summary_prev = anterior.get("SUMMARY_PREV", [])
+    if anterior.get("SUMMARY"):
+        summary_prev = anterior["SUMMARY"]
 
-    html = substituir_const(html, "LOTS", lots)
-    html = substituir_const(html, "MUDANCAS_RECENTES", mudancas_ranking)
-    html = substituir_const(html, "SUMMARY", summary)
-    html = substituir_const(html, "PMS_CV", pms_cv)
-    html = substituir_const(html, "LOTES_COMPRADOS", comprados)
-    html = substituir_const(html, "NOSSO_PLANTIO", nosso_plantio)
+    conjuntos = {
+        "LOTS": lots,
+        "MUDANCAS_RECENTES": mudancas_ranking,
+        "SUMMARY": summary,
+        "SUMMARY_PREV": summary_prev,
+        "PMS_CV": pms_cv,
+        "LOTES_COMPRADOS": comprados,
+        "NOSSO_PLANTIO": nosso_plantio,
+        "BENEF": benef if benef is not None else anterior.get("BENEF", []),
+        "DIAG_DATA": montar_diagnostico(lots, summary),
+    }
     if benef is None:
         log("  BENEF: preservado (planilha não informada)")
-    else:
-        html = substituir_const(html, "BENEF", benef)
 
     # Inverno 26/26 — totalmente separado da soja acima. Se a planilha de
-    # Inverno não estiver configurada (ID_ANALISES_INVERNO vazio) ou falhar,
-    # `inverno` vem None e os dados de Inverno já publicados são preservados
-    # (igual ao BENEF quando a planilha de beneficiados não é informada).
+    # Inverno não estiver configurada ou falhar, `inverno` vem None e os
+    # dados de Inverno já publicados são preservados (igual ao BENEF).
     if inverno is None:
         log("  Inverno: preservado (planilha não informada)")
+        for chave in ("LOTS_INVERNO", "NOSSO_PLANTIO_INVERNO",
+                      "LOTES_COMPRADOS_INVERNO", "CV_META_INVERNO",
+                      "BENEF_INVERNO"):
+            conjuntos[chave] = anterior.get(chave, [] if chave != "CV_META_INVERNO" else {})
     else:
-        html = substituir_const(html, "LOTS_INVERNO", inverno["lots"])
-        html = substituir_const(html, "NOSSO_PLANTIO_INVERNO", inverno["colheita"])
-        html = substituir_const(html, "LOTES_COMPRADOS_INVERNO", inverno["comprados"])
-        html = substituir_const(html, "CV_META_INVERNO", inverno["cv_meta"])
+        conjuntos["LOTS_INVERNO"] = inverno["lots"]
+        conjuntos["NOSSO_PLANTIO_INVERNO"] = inverno["colheita"]
+        conjuntos["LOTES_COMPRADOS_INVERNO"] = inverno["comprados"]
+        conjuntos["CV_META_INVERNO"] = inverno["cv_meta"]
         if inverno.get("benef") is not None:
-            html = substituir_const(html, "BENEF_INVERNO", inverno["benef"])
+            conjuntos["BENEF_INVERNO"] = inverno["benef"]
         else:
             log("  BENEF_INVERNO: preservado (planilha de beneficiados do Inverno ainda não existe)")
+            conjuntos["BENEF_INVERNO"] = anterior.get("BENEF_INVERNO", [])
 
-    # diagnóstico da safra — narrativa gerada a partir dos dados desta execução
-    # (antes era um texto estático, nunca atualizado pela automação)
-    diag = montar_diagnostico(lots, summary)
-    html = substituir_const(html, "DIAG_DATA", diag)
+    # Conjuntos estáticos (não vêm das planilhas do Drive): TZ_DATA e
+    # CAMPOS_SIGEF só existem no Firestore depois da migração única
+    # (scripts/migrar_dados_para_json.py --upload). Aqui eles são apenas
+    # preservados no JSON local, nunca apagados.
+    for chave in ("TZ_DATA", "CAMPOS_SIGEF"):
+        if chave in anterior:
+            conjuntos[chave] = anterior[chave]
 
-    # data no header e no rodapé
-    html, _ = re.subn(
-        r'(<div class="val" id="h-data"[^>]*>)[^<]*(</div>)',
-        rf"\g<1>{CARIMBO_HEADER}\2", html,
-    )
-    html, _ = re.subn(
-        r"Atualizado em [0-9/]+(?: \d{2}:\d{2})?",
-        f"Atualizado em {CARIMBO_HEADER}", html,
-    )
-
-    # histórico de aprovação
+    # histórico de aprovação — acrescenta um ponto por dia com composição nova
+    hist = list(anterior.get("HISTORICO_APROVACAO", []))
     total = len(lots)
     aprov = sum(1 for l in lots if l["ranking"] in APROVADOS)
     cont = defaultdict(int)
     for l in lots:
         cont[l["ranking"]] += 1
-
     ponto = {
         "data": HOJE,
         "rank_A": cont["A"], "rank_B": cont["B"], "rank_BV": cont["BV"],
@@ -1328,35 +1308,83 @@ def atualizar_html(lots, summary, pms_cv, comprados, benef, nosso_plantio, inver
         "total": total,
         "pctAprov": round(aprov / total * 100, 1) if total else 0,
     }
+    chaves = ["rank_A", "rank_B", "rank_BV", "rank_C", "rank_D", "rank_X", "total"]
 
-    m = re.search(r"HISTORICO_APROVACAO = (\[.*?\]);", html, re.DOTALL)
-    if m:
-        hist = json.loads(m.group(1))
-        chaves = ["rank_A", "rank_B", "rank_BV", "rank_C", "rank_D", "rank_X", "total"]
+    def igual(p):
+        return all(p.get(k) == ponto[k] for k in chaves)
 
-        def igual(p):
-            return all(p.get(k) == ponto[k] for k in chaves)
+    if any(igual(p) for p in hist):
+        for p in hist:
+            if igual(p):
+                p["data"] = HOJE
+        log("  histórico: composição igual, data atualizada")
+    else:
+        hist.append(ponto)
+        log(f"  histórico: novo ponto (#{len(hist)})")
+    conjuntos["HISTORICO_APROVACAO"] = hist
 
-        if any(igual(p) for p in hist):
-            for p in hist:
-                if igual(p):
-                    p["data"] = HOJE
-            log("  histórico: composição igual, data atualizada")
-        else:
-            hist.append(ponto)
-            log(f"  histórico: novo ponto (#{len(hist)})")
+    agora_iso = datetime.now(timezone(timedelta(hours=-3))).isoformat(timespec="seconds")
+    saida = {
+        "meta": {
+            "geradoEm": agora_iso,
+            "atualizadoEm": agora_iso,
+            "fonte": "scripts/atualizar.py (planilhas do Drive)",
+            "colecaoFirestore": "dashboard_soja",
+        },
+        "conjuntos": conjuntos,
+    }
+    os.makedirs(os.path.dirname(JSON_PATH), exist_ok=True)
+    with open(JSON_PATH, "w", encoding="utf-8") as f:
+        json.dump(saida, f, ensure_ascii=False)
+    log(f"  JSON gerado: {JSON_PATH} ({len(conjuntos)} conjuntos)")
 
-        html, _ = re.subn(
-            r"HISTORICO_APROVACAO = \[.*?\];",
-            f"HISTORICO_APROVACAO = {js(hist)};",
-            html, count=1, flags=re.DOTALL,
+    return total, aprov, dict(cont), agora_iso
+
+
+def enviar_firestore(conjuntos, atualizado_em):
+    """Envia cada conjunto como um documento dashboard_soja/{doc}.
+
+    Doc id = nome do conjunto em minúsculas (ex.: LOTS -> lots).
+    Documento: {atualizadoEm, dados}. Escreve SÓ os conjuntos gerados
+    nesta execução — TZ_DATA e CAMPOS_SIGEF não são tocados aqui
+    (upload único via scripts/migrar_dados_para_json.py --upload).
+
+    Credencial via FIREBASE_SERVICE_ACCOUNT_JSON (conteúdo do JSON da
+    conta de serviço) ou GOOGLE_APPLICATION_CREDENTIALS (caminho do
+    arquivo). Sem credencial, só avisa e pula — o JSON local continua
+    válido para subir depois. Retorna True se enviou, False se pulou.
+    """
+    cred_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    cred_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if not cred_json and not cred_path:
+        log("  AVISO: sem credencial de serviço, o upload ao Firestore foi pulado.")
+        log("    Configure o secret FIREBASE_SERVICE_ACCOUNT_JSON no repositório")
+        log("    (ou rode localmente com GOOGLE_APPLICATION_CREDENTIALS).")
+        log(f"    O JSON em {JSON_PATH} continua válido para subir depois.")
+        return False
+    try:
+        import firebase_admin
+        from firebase_admin import credentials, firestore
+    except ImportError:
+        log("  ERRO: firebase-admin não instalado. Rode: pip install firebase-admin")
+        return False
+    if cred_json:
+        cred = credentials.Certificate(json.loads(cred_json))
+    else:
+        cred = credentials.Certificate(cred_path)
+    firebase_admin.initialize_app(cred, {"projectId": "seedmax-4c755"})
+    db = firestore.client()
+    for nome, valor in conjuntos.items():
+        db.collection("dashboard_soja").document(nome.lower()).set(
+            {"atualizadoEm": atualizado_em, "dados": valor}
         )
-
-    with open(HTML_PATH, "w", encoding="utf-8") as f:
-        f.write(html)
-
-    return total, aprov, dict(cont)
-
+        log(f"  enviado: dashboard_soja/{nome.lower()}")
+    db.collection("dashboard_soja").document("meta").set(
+        {"atualizadoEm": atualizado_em,
+         "fonte": "scripts/atualizar.py (planilhas do Drive)"}
+    )
+    log("  enviado: dashboard_soja/meta")
+    return True
 
 # ---------------------------------------------------------------- resumo
 
@@ -1595,6 +1623,15 @@ def gravar_resumo(assunto, corpo, mudou):
 # ---------------------------------------------------------------- main
 
 def main():
+    # APOSENTADO: não baixa planilha, não gera JSON, não envia nada.
+    # Os dados vêm de qualidade/, mantidos pelo robô de seedmax-qualidade.
+    log("APOSENTADO: este script não roda mais.")
+    log("Os dados do dashboard vêm da coleção qualidade/, mantida pelo robô")
+    log("de seedmax-qualidade (atualizar-dados.yml, a cada 15 min).")
+    log("Nada foi baixado, processado ou enviado.")
+    return
+    global JSON_ANTERIOR
+    JSON_ANTERIOR = carregar_json_anterior()
     log("Baixando planilhas do Drive...")
     buf_analises = baixar(ID_ANALISES, "ANALISES")
     buf_benef    = baixar(ID_BENEF, "BENEFICIADOS", obrigatorio=False)
@@ -1611,7 +1648,7 @@ def main():
 
     if buf_benef is None:
         benef = None
-        log("\nBENEFICIADOS: pulado — o BENEF atual do index.html será preservado")
+        log("\nBENEFICIADOS: pulado — o BENEF atual do JSON anterior será preservado")
     else:
         log("\nProcessando BENEFICIADOS...")
         benef = parse_benef(buf_benef)
@@ -1634,8 +1671,7 @@ def main():
             buf_analises_inverno.seek(0)
             comprados_inverno = parse_inverno_comprados(buf_analises_inverno, lots_inverno)
 
-            with open(HTML_PATH, encoding="utf-8") as f:
-                cv_meta_atual_inverno = ler_const_obj(f.read(), "CV_META_INVERNO")
+            cv_meta_atual_inverno = JSON_ANTERIOR.get("CV_META_INVERNO", {})
             cv_meta_inverno = montar_cv_meta_inverno(lots_inverno, cv_meta_atual_inverno)
 
             # a planilha de Beneficiados do Inverno ainda não existe — quando
@@ -1659,8 +1695,16 @@ def main():
                 f"dados de Inverno já publicados serão preservados")
             inverno = None
 
-    log(f"\nInjetando no {HTML_PATH}...")
-    total, aprov, cont = atualizar_html(lots, summary, pms_cv, comprados, benef, nosso_plantio, inverno)
+    log("\nGravando dados (JSON + Firestore)...")
+    total, aprov, cont, atualizado_em = gravar_dados(
+        lots, summary, pms_cv, comprados, benef, nosso_plantio, inverno)
+    # Envia ao Firestore só os conjuntos gerados nesta execução; sem
+    # credencial, só grava o JSON e avisa (nada é perdido).
+    with open(JSON_PATH, encoding="utf-8") as f:
+        _conjuntos = json.load(f)["conjuntos"]
+    _gerados = {k: v for k, v in _conjuntos.items()
+                if k not in ("TZ_DATA", "CAMPOS_SIGEF")}
+    enviar_firestore(_gerados, atualizado_em)
 
     log("\nMontando resumo para o e-mail...")
     assunto, corpo, mudou = montar_resumo(lots, summary, comprados, benef)
