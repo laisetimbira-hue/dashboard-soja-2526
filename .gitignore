@@ -1,0 +1,8 @@
+# Dados da safra: gerados por scripts/atualizar.py a cada 15 min e enviados
+# ao Firestore. NÃO commitar — os dados vivem no Firestore, atrás do login.
+data/
+# Artefatos da automação de e-mail (gerados a cada execução)
+resumo_email.html
+erro_email.html
+__pycache__/
+*.pyc
